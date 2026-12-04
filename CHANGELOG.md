@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.1](https://github.com/geert36/NavimowHA/compare/NavimowHA-v1.10.0...NavimowHA-v1.10.1) (2026-12-04)
+
+
+### Performance Improvements
+
+* cut Home Assistant startup time from ~15-20 s to under 1 s ([5bb8f2b](https://github.com/geert36/NavimowHA/commit/5bb8f2b27a2185500da34140fe3fcf6985cb8da3))
+
 ## [1.10.0](https://github.com/geert36/NavimowHA/compare/NavimowHA-v1.9.1...NavimowHA-v1.10.0) (2026-11-26)
 
 
