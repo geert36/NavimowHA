@@ -42,20 +42,24 @@ PLATFORMS: list[Platform] = [
 ]
 
 
+# hass.data[DOMAIN] key for the integration's own OAuth2 implementation.
+_OAUTH_IMPLEMENTATION = "_oauth_implementation"
+
+
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     """Set up the Navimow component."""
     hass.data.setdefault(DOMAIN, {})
     _LOGGER.debug("Navimow async_setup called, registering OAuth2 implementation")
-    config_entry_oauth2_flow.async_register_implementation(
+    implementation = NavimowOAuth2Implementation(
         hass,
         DOMAIN,
-        NavimowOAuth2Implementation(
-            hass,
-            DOMAIN,
-            CLIENT_ID,
-            CLIENT_SECRET,
-        ),
+        CLIENT_ID,
+        CLIENT_SECRET,
     )
+    config_entry_oauth2_flow.async_register_implementation(
+        hass, DOMAIN, implementation
+    )
+    hass.data[DOMAIN][_OAUTH_IMPLEMENTATION] = implementation
     return True
 
 
@@ -63,6 +67,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Navimow from a config entry."""
     from mower_sdk.api import MowerAPI
     from mower_sdk.errors import MowerAPIError
+    from mower_sdk.models import Device
     from mower_sdk.sdk import NavimowSDK
 
     from .coordinator import NavimowCoordinator
@@ -77,9 +82,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return f"{value[:2]}***{value[-2:]}"
 
     try:
-        implementation = await config_entry_oauth2_flow.async_get_config_entry_implementation(
-            hass, entry
-        )
+        # The entry uses the integration's own, fixed OAuth implementation
+        # (registered in async_setup). Use it directly: looking it up through
+        # async_get_config_entry_implementation also polls every implementation
+        # provider (application_credentials, ...), which took ~9 s during a
+        # busy Home Assistant startup. Any other implementation still goes
+        # through the regular lookup.
+        implementation = hass.data[DOMAIN].get(_OAUTH_IMPLEMENTATION)
+        if entry.data.get("auth_implementation") != DOMAIN or implementation is None:
+            implementation = (
+                await config_entry_oauth2_flow.async_get_config_entry_implementation(
+                    hass, entry
+                )
+            )
         if not isinstance(implementation, NavimowOAuth2Implementation):
             raise ConfigEntryAuthFailed("Invalid OAuth2 implementation")
 
@@ -114,7 +129,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
         try:
-            devices = await api.async_get_devices()
+            # Read authList once, raw: the SDK's async_get_devices() drops the
+            # firmware, which authList sends under 'firmware' (the SDK looks
+            # for 'firmware_version'). Building the devices here saves a
+            # second authList round trip at startup.
+            response = await api._async_request("GET", "/openapi/smarthome/authList")
+            if not isinstance(response, dict) or response.get("code") != 1:
+                desc = response.get("desc") if isinstance(response, dict) else None
+                raise MowerAPIError(f"Failed to list devices: {desc}")
+            raw_devices = [
+                d
+                for d in (
+                    (response.get("data") or {}).get("payload", {}).get("devices")
+                    or []
+                )
+                if isinstance(d, dict)
+            ]
+            devices = [Device.from_dict(d) for d in raw_devices]
             _LOGGER.info("Discovered %d Navimow device(s)", len(devices))
         except MowerAPIError as err:
             _LOGGER.error("Failed to discover devices: %s", err)
@@ -128,31 +159,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not devices:
             _LOGGER.warning("No Navimow devices found")
 
-        # The SDK's Device.from_dict reads 'firmware_version', but authList
-        # actually sends the firmware under 'firmware' (upstream #97 /
-        # navimow-sdk #31), so device.firmware_version is empty and the device
-        # page shows no firmware. Re-read authList raw and fill it in, so
-        # sw_version is populated without waiting for an SDK release.
-        try:
-            _raw = await api._async_request("GET", "/openapi/smarthome/authList")
-            _raw_devices = (
-                (_raw.get("data") or {}).get("payload", {}).get("devices", [])
-                if isinstance(_raw, dict)
-                else []
-            )
-            _firmware_by_id = {
-                str(d.get("id")): d.get("firmware")
-                for d in _raw_devices
-                if isinstance(d, dict) and d.get("firmware")
-            }
-            for _device in devices:
-                if not getattr(_device, "firmware_version", None):
-                    _fw = _firmware_by_id.get(str(getattr(_device, "id", "")))
-                    if _fw:
-                        # 4-char wire code -> app notation: 0066 -> 1.0.6.6
-                        _device.firmware_version = format_firmware(_fw)
-        except Exception as err:  # noqa: BLE001 - firmware is cosmetic, never fatal
-            _LOGGER.debug("Could not enrich firmware version from authList: %s", err)
+        # authList sends the firmware as 'firmware' (a 4-char code such as
+        # 0066); show it as the app does (1.0.6.6) on the device page.
+        firmware_by_id = {
+            str(d.get("id")): d.get("firmware") for d in raw_devices if d.get("firmware")
+        }
+        for device in devices:
+            if not device.firmware_version:
+                firmware = firmware_by_id.get(str(device.id))
+                if firmware:
+                    device.firmware_version = format_firmware(firmware)
 
         try:
             mqtt_info = await api.async_get_mqtt_user_info()
@@ -437,7 +453,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         sdk = await hass.async_add_executor_job(_create_sdk, api)
         _attach_mqtt_debug_hooks(sdk, api)
         async_setup_services(hass, sdk)
-        hass.async_create_task(_probe_mqtt_status(sdk))
+        entry.async_create_background_task(
+            hass, _probe_mqtt_status(sdk), "navimow_mqtt_status_probe"
+        )
 
         coordinators: dict[str, NavimowCoordinator] = {}
         for device in devices:
